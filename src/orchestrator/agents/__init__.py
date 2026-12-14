@@ -12,6 +12,12 @@ from orchestrator.agents.supervisor import (
     synthesis_node,
 )
 
+from orchestrator.agents.reviewer import (
+    review_subtask,
+    run_review,
+    reviewer_node
+)
+
 __all__ = [
     "SpecialistOutput",
     "delivery_node",
@@ -22,4 +28,7 @@ __all__ = [
     "run_specialist_subtask",
     "run_synthesis",
     "synthesis_node",
+    "review_subtask",
+    "run_review",
+    "reviewer_node"
 ]
