@@ -62,7 +62,7 @@ class SubtaskResult(BaseModel):
     status: Literal["Success","Failed"]
     output: dict
     confidence: float = Field(ge=0.0, le=1.0)
-    error: str | None
+    error: str | None = None
     attempts: int = 1
     tool_calls: list[dict] = Field(default_factory=list)
     
