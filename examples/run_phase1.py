@@ -114,6 +114,7 @@ class _DemoSpecialistLLM:
 class _DemoReviewerLLM:
     def __init__(self, low_confidence: bool = False) -> None:
         self._low_confidence = low_confidence
+        self._seen_counts: dict[str, int] = {}
 
     def with_structured_output(self, _schema: Any) -> _DemoStructured:
         def _review(messages: list) -> ReviewResult:
@@ -123,7 +124,9 @@ class _DemoReviewerLLM:
                 if line.startswith("Subtask ID: "):
                     sid = line.removeprefix("Subtask ID: ").strip()
                     break
-            conf = 0.42 if (self._low_confidence and sid == "t1") else 0.92
+            self._seen_counts[sid] = self._seen_counts.get(sid, 0) + 1
+            is_first_escalated_pass = self._low_confidence and sid == "t1" and self._seen_counts[sid] == 1
+            conf = 0.42 if is_first_escalated_pass else 0.92
             return ReviewResult(
                 subtask_id=sid,
                 approved=True,
@@ -222,6 +225,45 @@ def _render_summary(result: dict[str, Any], registry) -> None:
         console.print(log_table)
 
 
+def _render_escalation_prompt(payload: dict[str, Any]) -> None:
+    console.print(
+        Panel(
+            f"[bold yellow]Human Escalation Required[/bold yellow]\n"
+            f"[bold]Reason:[/bold] {payload.get('reason')}\n"
+            f"[bold]Recommended Action:[/bold] [cyan]{payload.get('recommended_action')}[/cyan]\n"
+            f"[bold]Why:[/bold] {payload.get('recommendation_reason')}",
+            border_style="yellow",
+        )
+    )
+
+    subtasks = payload.get("subtasks", [])
+    if subtasks:
+        esc_table = Table(title="Subtask Details for Operator Review")
+        esc_table.add_column("ID", style="cyan")
+        esc_table.add_column("Status")
+        esc_table.add_column("Spec / Rev Conf")
+        esc_table.add_column("Output Summary")
+        esc_table.add_column("Review Feedback / Error")
+        for item in subtasks:
+            flag = " [red]*[/red]" if item.get("flagged") else ""
+            out = item.get("output") or {}
+            summary = out.get("summary") or str(out)[:80]
+            feedback = item.get("error") or item.get("reviewer_feedback") or "-"
+            esc_table.add_row(
+                f"{item['subtask_id']}{flag}",
+                item["status"],
+                f"{item['specialist_confidence']:.2f} / {item['reviewer_confidence']:.2f}",
+                summary,
+                feedback,
+            )
+        console.print(esc_table)
+
+    options = payload.get("options", {})
+    if options:
+        opts_lines = "\n".join(f"• [bold]{k}[/bold]: {v}" for k, v in options.items())
+        console.print(Panel(opts_lines, title="Valid Decisions", border_style="dim"))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run the Phase 1 Multi-Agent Orchestrator.")
     parser.add_argument("request", nargs="?", default="Analyze the sample metrics database and write a summary report.")
@@ -255,16 +297,13 @@ def main() -> None:
 
         while "__interrupt__" in result:
             payload = result["__interrupt__"][0].value
-            console.print(
-                Panel(
-                    f"[bold yellow]Human Escalation Required[/bold yellow]\nReason: {payload.get('reason')}",
-                    border_style="yellow",
-                )
-            )
+            _render_escalation_prompt(payload)
             if args.auto_approve:
-                decision = "Approved automatically via --auto-approve."
+                decision = {"action": "approve", "note": "Approved automatically via --auto-approve."}
             else:
-                decision = console.input("[bold yellow]Enter human operator decision:[/bold yellow] ")
+                decision = console.input(
+                    "[bold yellow]Decision (approve | retry: <feedback> | reject: <reason>):[/bold yellow] "
+                )
             result = app.invoke(Command(resume=decision), config=config)
 
         _render_summary(result, registry)

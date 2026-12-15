@@ -370,10 +370,14 @@ def test_graph_human_escalation_interrupt_and_resume(tmp_path: Path) -> None:
     )
     thread_cfg = {"configurable": {"thread_id": "test-hitl"}}
 
-    # 1. Initial run should pause at human_escalation
+    # 1. Initial run should pause at human_escalation with rich operator context
     paused = app.invoke({"user_request": "Forecast Q1 growth"}, config=thread_cfg)
     assert "__interrupt__" in paused
-    assert "t1" in paused["__interrupt__"][0].value["reason"]
+    payload = paused["__interrupt__"][0].value
+    assert "t1" in payload["reason"]
+    assert payload["recommended_action"] == "approve"
+    assert payload["subtasks"][0]["output"]["summary"] == "Uncertain projection"
+    assert set(payload["options"].keys()) == {"approve", "retry", "reject"}
 
     # 2. Resume with human operator decision
     resumed = app.invoke(
@@ -385,3 +389,145 @@ def test_graph_human_escalation_interrupt_and_resume(tmp_path: Path) -> None:
     assert resumed["needs_human_escalation"] is False
     assert resumed["final_output"] == "Final answer incorporating human approval."
     assert "Approved by operator with disclaimer." in supervisor_llm.synthesis_prompts[0]
+
+
+def test_graph_human_escalation_retry_branch(tmp_path: Path) -> None:
+    registry = build_default_registry(sandbox_dir=tmp_path)
+    plan = ExecutionPlan(
+        goal_summary="Test human retry branch",
+        subtasks=[
+            Subtask(
+                id="t1",
+                description="Fetch baseline",
+                assigned_specialist=SpecialistType.RESEARCH,
+                dependencies=[],
+                required_input=[],
+                expected_output_format=["text"],
+                estimated_complexity="medium",
+            ),
+            Subtask(
+                id="t2",
+                description="Write final memo",
+                assigned_specialist=SpecialistType.WRITING,
+                dependencies=["t1"],
+                required_input=["t1 baseline"],
+                expected_output_format=["text"],
+                estimated_complexity="low",
+            ),
+        ],
+    )
+
+    specialist_llm = ScriptedSpecialistLLM(
+        {
+            "t1": {
+                "turn": lambda _a, _m: AIMessage(content="Fetched."),
+                "final": lambda attempt, _m: SpecialistOutput(
+                    summary=f"t1 attempt {attempt}",
+                    details="Weak estimate" if attempt == 1 else "Verified baseline 98.2ms",
+                    confidence=0.35 if attempt == 1 else 0.94,
+                ),
+            },
+            "t2": {
+                "turn": lambda _a, _m: AIMessage(content="Memo written."),
+                "final": lambda _a, _m: SpecialistOutput(
+                    summary="Final memo", details="Uses verified baseline", confidence=0.92
+                ),
+            },
+        }
+    )
+
+    t1_reviews = {"n": 0}
+
+    def review_handler(sid: str, _t: str) -> ReviewResult:
+        if sid == "t1":
+            t1_reviews["n"] += 1
+            if t1_reviews["n"] == 1:
+                return ReviewResult(
+                    subtask_id="t1",
+                    approved=True,
+                    confidence=0.40,
+                    feedback="Low confidence",
+                    issues=[],
+                )
+        return ReviewResult(subtask_id=sid, approved=True, confidence=0.93, feedback="OK", issues=[])
+
+    app = build_graph(
+        registry=registry,
+        supervisor_llm=ScriptedSupervisorLLM(plan, final_text="Completed after human retry."),  # type: ignore[arg-type]
+        specialist_llm=specialist_llm,  # type: ignore[arg-type]
+        reviewer_llm=ScriptedReviewerLLM(review_handler),  # type: ignore[arg-type]
+    )
+    thread_cfg = {"configurable": {"thread_id": "test-hitl-retry"}}
+
+    paused = app.invoke({"user_request": "Produce verified memo"}, config=thread_cfg)
+    assert "__interrupt__" in paused
+
+    resumed = app.invoke(
+        Command(resume="retry: Verify baseline from official SQLite metrics"),
+        config=thread_cfg,
+    )
+    assert "__interrupt__" not in resumed
+    assert resumed["final_output"] == "Completed after human retry."
+    assert "Verify baseline from official SQLite metrics" in specialist_llm.seen_prompts["t1"][1]
+    assert "t2" in resumed["completed_subtasks"]
+
+
+def test_graph_human_escalation_reject_branch(tmp_path: Path) -> None:
+    registry = build_default_registry(sandbox_dir=tmp_path)
+    plan = ExecutionPlan(
+        goal_summary="Test human reject branch",
+        subtasks=[
+            Subtask(
+                id="t1",
+                description="Risky action",
+                assigned_specialist=SpecialistType.RESEARCH,
+                dependencies=[],
+                required_input=[],
+                expected_output_format=["text"],
+                estimated_complexity="high",
+            )
+        ],
+    )
+
+    supervisor_llm = ScriptedSupervisorLLM(plan, final_text="Should never be reached")
+    specialist_llm = ScriptedSpecialistLLM(
+        {
+            "t1": {
+                "turn": lambda _a, _m: AIMessage(content="Attempted."),
+                "final": lambda _a, _m: SpecialistOutput(
+                    summary="Unverified", details="No source", confidence=0.20
+                ),
+            }
+        }
+    )
+    reviewer_llm = ScriptedReviewerLLM(
+        lambda sid, _t: ReviewResult(
+            subtask_id=sid,
+            approved=False,
+            confidence=0.20,
+            feedback="No evidence",
+            issues=["Missing source"],
+        )
+    )
+
+    app = build_graph(
+        registry=registry,
+        supervisor_llm=supervisor_llm,  # type: ignore[arg-type]
+        specialist_llm=specialist_llm,  # type: ignore[arg-type]
+        reviewer_llm=reviewer_llm,  # type: ignore[arg-type]
+    )
+    thread_cfg = {"configurable": {"thread_id": "test-hitl-reject"}}
+
+    # First run retries once automatically (max_retries=2), then escalates on attempt 2
+    paused = app.invoke({"user_request": "Run risky task"}, config=thread_cfg)
+    assert "__interrupt__" in paused
+    assert paused["__interrupt__"][0].value["recommended_action"] == "retry"
+
+    resumed = app.invoke(
+        Command(resume="reject: Insufficient evidence to proceed"),
+        config=thread_cfg,
+    )
+    assert "__interrupt__" not in resumed
+    assert resumed["human_decision"] == "REJECTED: Insufficient evidence to proceed"
+    assert "Task stopped by human operator: Insufficient evidence to proceed" == resumed["final_output"]
+    assert supervisor_llm.synthesis_prompts == []  # Synthesis was skipped!
