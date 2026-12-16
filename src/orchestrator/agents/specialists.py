@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from orchestrator.memory.working import WorkingMemoryStore
 import json
 from typing import Any
 
@@ -185,12 +186,23 @@ def run_specialist_subtask(
 def make_specialist_node(
     registry: ToolRegistry,
     llm: BaseChatModel | None = None,
+    working_memory: WorkingMemoryStore | None = None,
 ):
     """Return a LangGraph node that runs a single dispatched subtask."""
     def specialist_node(state: dict[str, Any]) -> dict[str, Any]:
-        # In Lesson 4, LangGraph's `Send` will pass {"subtask": Subtask, ...state}
+
         subtask: Subtask = state["subtask"]
         result = run_specialist_subtask(subtask, state, registry, llm=llm)
+
+        if working_memory is not None and state.get("task_id"):
+            working_memory.save_subtask_result(state["task_id"], result)
+            if result.status == "Failed" and result.error:
+                working_memory.append_error(
+                    state["task_id"],
+                    f"specialist:{subtask.id}",
+                    result.error,
+                )
+
         return {
             "completed_subtasks": {subtask.id: result},
             "retry_count": {subtask.id: result.attempts},

@@ -1,4 +1,6 @@
 from __future__ import annotations
+from orchestrator.memory.working import WorkingMemoryStore
+from orchestrator.memory.long_term import LongTermMemoryStore, extract_memories_from_task
 from typing import Any
 from uuid import uuid4
 
@@ -29,15 +31,22 @@ Combine the verified subtask results into one clear, accurate, well-structured r
 answers the user's original request. If a human operator provided a decision or guidance, follow it."""
 
 
-def intake_node(state: OrchestratorState) -> dict[str, Any]:
+def intake_node(state: OrchestratorState,working_memory: WorkingMemoryStore | None = None) -> dict[str, Any]:
     """Initialize task tracking fields and record task intake in the execution trace."""
     user_request = state["user_request"].strip()
+    user_id = state.get("user_id") or "default_user"
+
     if not user_request:
         raise ValueError("user_request cannot be empty")
 
     task_id = state.get("task_id") or uuid4().hex[:8]
+    
+    if working_memory is not None:
+        working_memory.init_task(task_id,user_id,user_request)
     return {
         "task_id": task_id,
+        "user_id": user_id,
+        "retrieved_memories": [],
         "user_request": user_request,
         "plan": None,
         "completed_subtasks": {},
@@ -56,28 +65,68 @@ def intake_node(state: OrchestratorState) -> dict[str, Any]:
         ],
     }
 
+def _format_memories_for_prompt(memories: list[tuple[Any, float]]) -> str:
+    """Group retrieved MemoryRecords into outcomes, preferences, and domain facts."""
+    if not memories:
+        return "No relevant past memories found."
+
+    lines: list[str] = []
+    for record, score in memories:
+        status_tag = "WORKED" if record.worked else "FAILED"
+        tools_str = ", ".join(record.tools_used) if record.tools_used else "none"
+        lines.append(
+            f"- [{record.category.value} | {status_tag} | sim={score:.2f} | tools={tools_str}] "
+            f"{record.content} (plan: {record.plan_summary or 'n/a'})"
+        )
+    return "\n".join(lines)
+
 
 def run_planning(
     state: OrchestratorState,
     llm: BaseChatModel | None = None,
+    long_term_memory: LongTermMemoryStore | None = None,
+    working_memory: WorkingMemoryStore | None = None,
 ) -> dict[str, Any]:
-    """Decompose user_request into a validated ExecutionPlan using structured output."""
+    """Retrieve relevant long-term memories, decompose user_request, and sync Redis working memory."""
+    user_id = state.get("user_id") or "default_user"
+    retrieved_tuples = (
+        long_term_memory.query_memories(user_id=user_id, query=state["user_request"], top_k=5)
+        if long_term_memory is not None
+        else []
+    )
+    memory_context = _format_memories_for_prompt(retrieved_tuples)
+
     model = llm or get_llm("supervisor")
     structured_llm = model.with_structured_output(ExecutionPlan)
 
     plan: ExecutionPlan = structured_llm.invoke([
         SystemMessage(content=PLANNING_SYSTEM_PROMPT),
-        HumanMessage(content=f"User request:\n{state['user_request']}"),
+        HumanMessage(
+            content=(
+                f"User request:\n{state['user_request']}\n\n"
+                f"Relevant memories from past runs:\n{memory_context}"
+            )
+        ),
     ])
+
+    if working_memory is not None and state.get("task_id"):
+        working_memory.save_plan(state["task_id"], plan)
+
+    serialized_memories = [
+        {"id": rec.id, "category": rec.category.value, "content": rec.content, "similarity": round(score, 3)}
+        for rec, score in retrieved_tuples
+    ]
 
     return {
         "plan": plan,
+        "retrieved_memories": serialized_memories,
         "execution_trace": [
             {
                 "node": "planning",
                 "task_id": state.get("task_id"),
                 "subtask_count": len(plan.subtasks),
                 "subtask_ids": [s.id for s in plan.subtasks],
+                "memories_retrieved": len(serialized_memories),
             }
         ],
     }
@@ -149,6 +198,37 @@ def delivery_node(state: OrchestratorState) -> dict[str, Any]:
                 "task_id": state.get("task_id"),
                 "has_final_output": bool(state.get("final_output")),
                 "completed_count": len(state.get("completed_subtasks", {})),
+            }
+        ]
+    }
+
+def run_delivery(
+    state: OrchestratorState,
+    long_term_memory: LongTermMemoryStore | None = None,
+    working_memory: WorkingMemoryStore | None = None,
+    llm: BaseChatModel | None = None,
+) -> dict[str, Any]:
+    """Persist extracted long-term memories to ChromaDB and clear Redis working memory."""
+    records = []
+    if long_term_memory is not None and state.get("task_id"):
+        records = extract_memories_from_task(
+            state,
+            user_id=state.get("user_id") or "default_user",
+            llm=llm,
+        )
+        long_term_memory.add_memories(records)
+
+    if working_memory is not None and state.get("task_id"):
+        working_memory.clear(state["task_id"])
+
+    return {
+        "execution_trace": [
+            {
+                "node": "delivery",
+                "task_id": state.get("task_id"),
+                "has_final_output": bool(state.get("final_output")),
+                "completed_count": len(state.get("completed_subtasks", {})),
+                "memories_saved": len(records),
             }
         ]
     }

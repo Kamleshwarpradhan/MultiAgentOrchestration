@@ -1,5 +1,5 @@
 import operator
-from typing import Annotated, TypedDict, Literal
+from typing import Annotated, TypedDict, Literal, Any
 from pydantic import BaseModel, Field, model_validator
 from enum import Enum
 
@@ -78,6 +78,8 @@ def merge_dicts(left: dict, right: dict) -> dict:
 
 class OrchestratorState(TypedDict):
     task_id: str
+    user_id: str
+    retrieved_memories: list[dict[str, Any]]
     user_request: str
     plan: ExecutionPlan | None
     completed_subtasks: Annotated[dict[str,SubtaskResult],merge_dicts]

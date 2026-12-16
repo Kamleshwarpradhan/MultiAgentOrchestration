@@ -1,4 +1,6 @@
 from __future__ import annotations
+from orchestrator.memory.long_term import LongTermMemoryStore
+from orchestrator.memory.working import WorkingMemoryStore
 from typing import Any
 
 from langchain_core.language_models.chat_models import BaseChatModel
@@ -10,8 +12,8 @@ from langgraph.types import Send, interrupt
 from orchestrator.agents.reviewer import run_review
 from orchestrator.agents.specialists import make_specialist_node
 from orchestrator.agents.supervisor import (
-    delivery_node,
     intake_node,
+    run_delivery,
     run_planning,
     run_synthesis,
 )
@@ -259,6 +261,8 @@ def build_graph(
     supervisor_llm: BaseChatModel | None = None,
     specialist_llm: BaseChatModel | None = None,
     reviewer_llm: BaseChatModel | None = None,
+    working_memory: WorkingMemoryStore | None = None,
+    long_term_memory: LongTermMemoryStore | None = None,
     checkpointer: Any = None,
 ):
     """Wire all layers into a compiled LangGraph StateGraph."""
@@ -280,13 +284,32 @@ def build_graph(
     graph = StateGraph(OrchestratorState)
 
     # Add nodes:
-    graph.add_node("intake", intake_node)
-    graph.add_node("planning", lambda s: run_planning(s, llm=supervisor_llm))
-    graph.add_node("specialist", make_specialist_node(tool_registry, llm=specialist_llm))
+    graph.add_node("intake", lambda s: intake_node(s, working_memory=working_memory))
+    graph.add_node(
+        "planning",
+        lambda s: run_planning(
+            s,
+            llm=supervisor_llm,
+            long_term_memory=long_term_memory,
+            working_memory=working_memory,
+        ),
+    )
+    graph.add_node(
+        "specialist",
+        make_specialist_node(tool_registry, llm=specialist_llm, working_memory=working_memory),
+    )
     graph.add_node("review", lambda s: run_review(s, llm=reviewer_llm))
     graph.add_node("human_escalation", human_escalation_node)
     graph.add_node("synthesis", lambda s: run_synthesis(s, llm=supervisor_llm))
-    graph.add_node("delivery", delivery_node)
+    graph.add_node(
+        "delivery",
+        lambda s: run_delivery(
+            s,
+            long_term_memory=long_term_memory,
+            working_memory=working_memory,
+            llm=supervisor_llm,
+        ),
+    )
     
     # Wire edges:
     graph.add_edge(START, "intake")
