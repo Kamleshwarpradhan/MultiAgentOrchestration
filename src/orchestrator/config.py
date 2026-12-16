@@ -12,6 +12,9 @@ class AppSettings(BaseSettings):
     working_memory_ttl_seconds: int = 3600
     chroma_persist_dir: str = "./chroma_db"
     embedding_model: str = "models/gemini-embedding-001"
+    memory_half_life_days: float = 30.0
+    memory_min_importance: float = 0.2
+    memory_consolidation_threshold: float = 0.85
     langfuse_public_key: str = ""
     langfuse_secret_key: str = ""
     langfuse_base_url: str = "https://cloud.langfuse.com"
