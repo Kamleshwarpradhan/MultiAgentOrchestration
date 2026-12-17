@@ -7,11 +7,14 @@ from fastapi.middleware.cors import CORSMiddleware
 from langchain_core.language_models.chat_models import BaseChatModel
 from pydantic import BaseModel, Field
 
+from orchestrator.api.review_api import create_review_router
+from orchestrator.hitl import ApprovalQueueStore
 from orchestrator.memory import (
     LongTermMemoryStore,
     MemoryCategory,
     MemoryManager,
     MemoryRecord,
+    WorkingMemoryStore,
 )
 
 
@@ -47,6 +50,13 @@ def create_app(
     store: LongTermMemoryStore | None = None,
     manager: MemoryManager | None = None,
     llm: BaseChatModel | None = None,
+    approval_queue: ApprovalQueueStore | None = None,
+    working_memory: WorkingMemoryStore | None = None,
+    compiled_graph: Any | None = None,
+    supervisor_llm: BaseChatModel | None = None,
+    specialist_llm: BaseChatModel | None = None,
+    reviewer_llm: BaseChatModel | None = None,
+    chat_llm: BaseChatModel | None = None,
 ) -> FastAPI:
     """Build the FastAPI app exposing memory inspection, management, and deletion."""
     app = FastAPI(title="Multi-Agent Memory API", version="0.1.0")
@@ -163,6 +173,20 @@ def create_app(
             raise HTTPException(status_code=404, detail="Memory not found")
 
         return DeleteResponse(user_id=user_id,deleted_count=deleted)
+
+    app.include_router(
+        create_review_router(
+            approval_queue=approval_queue,
+            long_term_memory=store,
+            working_memory=working_memory,
+            compiled_graph=compiled_graph,
+            supervisor_llm=supervisor_llm or llm,
+            specialist_llm=specialist_llm,
+            reviewer_llm=reviewer_llm,
+            chat_llm=chat_llm or llm,
+            store_getter=lambda: _get_manager()[0],
+        )
+    )
 
     return app
 

@@ -1,5 +1,4 @@
 from __future__ import annotations
-from orchestrator.agents.supervisor import SYNTHESIS_SYSTEM_PROMPT
 from orchestrator.memory.working import WorkingMemoryStore
 from orchestrator.memory.long_term import LongTermMemoryStore, extract_memories_from_task
 from typing import Any

@@ -7,10 +7,13 @@ import {
   listMemories,
   pruneMemories,
 } from "./api/memories";
+import { listReviewQueue } from "./api/reviews";
+import ReviewWorkspace from "./components/ReviewWorkspace.jsx";
 
 const TABS = [
   { id: "overview", label: "Overview" },
   { id: "memories", label: "Memories" },
+  { id: "review", label: "Human Review" },
   { id: "add", label: "Add Memory" },
   { id: "maintenance", label: "Maintenance" },
 ];
@@ -41,6 +44,7 @@ export default function App() {
     memories: [],
   });
   const [loading, setLoading] = useState(false);
+  const [queueItems, setQueueItems] = useState([]);
   const [busyAction, setBusyAction] = useState("");
   const [statusMessage, setStatusMessage] = useState("");
   const [errorMessage, setErrorMessage] = useState("");
@@ -68,9 +72,19 @@ export default function App() {
     }
   }, []);
 
+  const fetchQueue = useCallback(async (uid) => {
+    try {
+      const items = await listReviewQueue({ user_id: uid });
+      setQueueItems(items);
+    } catch {
+      // Queue errors surface via main refresh if backend is down
+    }
+  }, []);
+
   useEffect(() => {
     fetchMemories(activeUserId, "", "");
-  }, [activeUserId, fetchMemories]);
+    fetchQueue(activeUserId);
+  }, [activeUserId, fetchMemories, fetchQueue]);
 
   const stats = useMemo(() => {
     const items = memoriesData.memories || [];
@@ -233,6 +247,8 @@ export default function App() {
     }
   }
 
+  const pendingReviewCount = queueItems.filter((item) => item.status === "pending").length;
+
   const counts = memoriesData.counts_by_category || {};
   const maxCategoryCount = Math.max(
     1,
@@ -315,6 +331,9 @@ export default function App() {
                 {tab.id === "memories" && (
                   <span className="tab-count">{memoriesData.total}</span>
                 )}
+                {tab.id === "review" && pendingReviewCount > 0 && (
+                  <span className="tab-count tab-count-alert">{pendingReviewCount}</span>
+                )}
               </button>
             );
           })}
@@ -333,7 +352,10 @@ export default function App() {
             <button
               type="button"
               className="btn btn-outline"
-              onClick={() => fetchMemories(activeUserId, searchQuery, categoryFilter)}
+              onClick={() => {
+                fetchMemories(activeUserId, searchQuery, categoryFilter);
+                fetchQueue(activeUserId);
+              }}
               disabled={loading}
             >
               {loading ? "Refreshing..." : "Refresh"}
@@ -706,6 +728,22 @@ export default function App() {
               </button>
             </article>
           </div>
+        </section>
+
+        {/* TAB 5: HUMAN REVIEW INTERFACE */}
+        <section
+          role="tabpanel"
+          id="panel-review"
+          aria-labelledby="tab-review"
+          hidden={activeTab !== "review"}
+        >
+          <ReviewWorkspace
+            activeUserId={activeUserId}
+            queueItems={queueItems}
+            onQueueRefresh={() => Promise.all([fetchQueue(activeUserId), fetchMemories(activeUserId, searchQuery, categoryFilter)])}
+            onStatusChange={setStatusMessage}
+            onErrorChange={setErrorMessage}
+          />
         </section>
       </main>
 
