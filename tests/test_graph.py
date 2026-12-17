@@ -377,7 +377,7 @@ def test_graph_human_escalation_interrupt_and_resume(tmp_path: Path) -> None:
     assert "t1" in payload["reason"]
     assert payload["recommended_action"] == "approve"
     assert payload["subtasks"][0]["output"]["summary"] == "Uncertain projection"
-    assert set(payload["options"].keys()) == {"approve", "retry", "reject"}
+    assert set(payload["options"].keys()) == {"approve", "retry", "reject", "modify", "take_over"}
 
     # 2. Resume with human operator decision
     resumed = app.invoke(

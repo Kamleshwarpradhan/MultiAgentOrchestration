@@ -7,7 +7,11 @@ from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import HumanMessage, SystemMessage
 
 from orchestrator.config import settings
+from orchestrator.hitl.policy import evaluate_review_policy
+from orchestrator.hitl.queue import ApprovalQueueStore, build_approval_item
+from orchestrator.hitl.schemas import ApprovalLevel
 from orchestrator.llm import get_llm
+from orchestrator.memory.long_term import LongTermMemoryStore
 from orchestrator.state import (
     OrchestratorState,
     ReviewResult,
@@ -68,29 +72,19 @@ def review_subtask(
 def run_review(
     state: OrchestratorState,
     llm: BaseChatModel | None = None,
+    approval_queue: ApprovalQueueStore | None = None,
+    long_term_memory: LongTermMemoryStore | None = None,
 ) -> dict[str, Any]:
-    """Review newly completed or retried subtasks and decide if escalation is needed."""
+    """Review newly completed or retried subtasks and evaluate escalation policy."""
     plan = state.get("plan")
     completed = state.get("completed_subtasks", {})
     existing_reviews = state.get("review_results", {})
     retry_counts = state.get("retry_count", {})
 
-    # TODO 1: Build `subtasks_by_id = {s.id: s for s in plan.subtasks}` (if `plan` exists, else `{}`).
-    if plan:
-        subtasks_by_id = {s.id: s for s in plan.subtasks}
-    else:
-        subtasks_by_id = {}
-    # TODO 2: Create `new_reviews: dict[str, ReviewResult] = {}` and loop over `subtask_id, result`
-    #         in `completed.items()`:
-    #         - Skip `subtask_id` if it already has an approved review in `existing_reviews`
-    #           (`prev = existing_reviews.get(subtask_id); if prev and prev.approved: continue`).
-    #           (Why? An approved task won't re-run, whereas a previously rejected task WAS retried
-    #            and MUST be re-reviewed!)
-    #         - Look up `subtask = subtasks_by_id.get(subtask_id)` (skip if None).
-    #         - Call `new_reviews[subtask_id] = review_subtask(subtask, result, state["user_request"], llm=llm)`.
+    subtasks_by_id = {s.id: s for s in plan.subtasks} if plan else {}
 
-    new_reviews: dict[str,ReviewResult] = {}
-    for subtask_id,result in completed.items():
+    new_reviews: dict[str, ReviewResult] = {}
+    for subtask_id, result in completed.items():
         prev = existing_reviews.get(subtask_id)
         if prev and prev.approved:
             continue
@@ -98,48 +92,34 @@ def run_review(
         if not subtask:
             continue
         new_reviews[subtask_id] = review_subtask(subtask, result, state["user_request"], llm=llm)
-    # TODO 3: Merge `all_reviews = {**existing_reviews, **new_reviews}` and evaluate escalation
-    #         across `new_reviews`:
-    #         - `needs_escalation = False`, `escalation_reasons: list[str] = []`
-    #         - For each `sid, rev` in `new_reviews.items()`:
-    #             * `res = completed[sid]`
-    #             * `eff_conf = min(res.confidence, rev.confidence)`
-    #             * `attempts = retry_counts.get(sid, res.attempts)`
-    #             * If `not rev.approved and attempts >= settings.max_retries`:
-    #                   set `needs_escalation = True` and append reason (retries exhausted)
-    #             * Elif `rev.approved and eff_conf < settings.confidence_threshold`:
-    #                   set `needs_escalation = True` and append reason (low confidence)
 
-    all_reviews = {**existing_reviews,**new_reviews}
-    needs_escalation = False
-    escalation_reasons: list[str] = []
+    # Evaluate Phase 3 policy against only newly reviewed subtasks (+ existing failed/retried ones)
+    evaluation = evaluate_review_policy(completed, new_reviews, retry_counts)
 
-    for subtask_id,review in new_reviews.items():
-        result = completed[subtask_id]
-        effective_confidence = min(result.confidence,review.confidence)
-        attempts = retry_counts.get(subtask_id,result.attempts)
-        if not review.approved and attempts >= settings.max_retries:
-            needs_escalation = True
-            escalation_reasons.append(f"Subtask {subtask_id} retries exhausted")
-        elif review.approved and effective_confidence < settings.confidence_threshold:
-            needs_escalation = True
-            escalation_reasons.append(f"Subtask {subtask_id} low confidence")
-    # TODO 4: Return partial state dict:
-    #         {
-    #             "review_results": new_reviews,
-    #             "needs_human_escalation": needs_escalation,
-    #             "escalation_reason": "; ".join(escalation_reasons) if escalation_reasons else None,
-    #             "execution_trace": [{"node": "review", "reviewed_ids": list(new_reviews.keys()), "needs_human_escalation": needs_escalation}],
-    #         }
+    if evaluation.level == ApprovalLevel.NOTIFY and approval_queue is not None:
+        notify_item = build_approval_item(
+            state={**state, "review_results": {**existing_reviews, **new_reviews}},
+            evaluation=evaluation,
+            stage="review",
+            proposed_action="Continue execution (borderline confidence notification)",
+            agent_reasoning="; ".join(evaluation.reasons),
+            long_term_memory=long_term_memory,
+        )
+        approval_queue.push(notify_item)
+
+    needs_escalation = evaluation.should_pause
+    escalation_reason = "; ".join(evaluation.reasons) if needs_escalation else None
+
     return {
         "review_results": new_reviews,
         "needs_human_escalation": needs_escalation,
-        "escalation_reason": "; ".join(escalation_reasons) if escalation_reasons else None,
+        "escalation_reason": escalation_reason,
         "execution_trace": [
             {
                 "node": "review",
                 "reviewed_ids": list(new_reviews.keys()),
                 "needs_human_escalation": needs_escalation,
+                "approval_level": evaluation.level.value if evaluation.level else None,
             }
         ],
     }

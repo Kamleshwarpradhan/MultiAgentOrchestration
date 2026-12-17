@@ -15,6 +15,7 @@ class AppSettings(BaseSettings):
     memory_half_life_days: float = 30.0
     memory_min_importance: float = 0.2
     memory_consolidation_threshold: float = 0.85
+    plan_confidence_threshold: float = 0.7
     langfuse_public_key: str = ""
     langfuse_secret_key: str = ""
     langfuse_base_url: str = "https://cloud.langfuse.com"

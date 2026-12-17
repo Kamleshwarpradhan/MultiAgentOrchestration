@@ -1,4 +1,5 @@
 from __future__ import annotations
+from orchestrator.agents.supervisor import SYNTHESIS_SYSTEM_PROMPT
 from orchestrator.memory.working import WorkingMemoryStore
 from orchestrator.memory.long_term import LongTermMemoryStore, extract_memories_from_task
 from typing import Any
@@ -24,7 +25,8 @@ Rules:
 2. Only add a subtask ID to `dependencies` if that subtask genuinely needs its output.
    Independent subtasks should have empty `dependencies` so they can run in parallel.
 3. Never create dependency cycles.
-4. Keep subtasks concrete and specify expected output formats clearly."""
+4. Keep subtasks concrete and specify expected output formats clearly.
+5. Set `plan_confidence` (0.0-1.0) honestly and summarize your `reasoning`."""
 
 SYNTHESIS_SYSTEM_PROMPT = """You are the Supervisor Agent synthesizing specialist outputs into a final answer.
 Combine the verified subtask results into one clear, accurate, well-structured response that directly
@@ -53,6 +55,7 @@ def intake_node(state: OrchestratorState,working_memory: WorkingMemoryStore | No
         "review_results": {},
         "retry_count": {},
         "needs_human_escalation": False,
+        "require_human_review": bool(state.get("require_human_review", False)),
         "escalation_reason": None,
         "human_decision": None,
         "final_output": None,
@@ -98,6 +101,10 @@ def run_planning(
 
     model = llm or get_llm("supervisor")
     structured_llm = model.with_structured_output(ExecutionPlan)
+    modify_block = ""
+    human_decision = str(state.get("human_decision") or "")
+    if human_decision.startswith("MODIFY_PLAN:"):
+        modify_block = f"\n\nHuman plan modification request:\n{human_decision}"
 
     plan: ExecutionPlan = structured_llm.invoke([
         SystemMessage(content=PLANNING_SYSTEM_PROMPT),
@@ -105,6 +112,7 @@ def run_planning(
             content=(
                 f"User request:\n{state['user_request']}\n\n"
                 f"Relevant memories from past runs:\n{memory_context}"
+                f"{modify_block}"
             )
         ),
     ])

@@ -22,6 +22,8 @@ class Subtask(BaseModel):
 class ExecutionPlan(BaseModel):
     goal_summary:str
     subtasks:list[Subtask]
+    plan_confidence: float = Field(default=1.0, ge=0.0, le=1.0)
+    reasoning: str = ""
 
     @model_validator(mode="after")
     def validate_dependencies(self) -> "ExecutionPlan":
@@ -86,6 +88,7 @@ class OrchestratorState(TypedDict):
     review_results: Annotated[dict[str,ReviewResult],merge_dicts]
     retry_count: Annotated[dict[str,int],merge_dicts]
     needs_human_escalation: bool
+    require_human_review: bool
     escalation_reason: str | None
     human_decision: str | None
     final_output: str | None
