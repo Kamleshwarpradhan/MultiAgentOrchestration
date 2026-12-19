@@ -277,7 +277,7 @@ def build_default_registry(
         if ";" in cleaned.rstrip(";"):
             raise ValueError("Multiple SQL statements are not allowed")
         sql = cleaned.rstrip(";").strip()
-        if not re.match(r"^(SELECT|WITH)\b", sql, re.IGNORECASE):
+        if not re.match(r"^(SELECT|WITH|PRAGMA\s+(table_info|table_list)\b)", sql, re.IGNORECASE):
             raise PermissionError("Only read-only SELECT/WITH queries are permitted")
 
         conn = sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True)

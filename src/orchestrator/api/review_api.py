@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from typing import Any, Callable, Literal
 from uuid import uuid4
 
@@ -12,8 +13,9 @@ from pydantic import BaseModel, Field
 
 from orchestrator.graph import build_graph
 from orchestrator.hitl import ApprovalItem, ApprovalQueueStore, HumanAction
-from orchestrator.llm import get_llm
+from orchestrator.llm import extract_message_text, get_llm
 from orchestrator.memory import LongTermMemoryStore, MemoryCategory, MemoryRecord, WorkingMemoryStore
+from orchestrator.observability import flush_langfuse, get_langfuse_callback
 
 
 class RunTaskRequest(BaseModel):
@@ -27,8 +29,12 @@ class TaskStatusResponse(BaseModel):
     thread_id: str
     user_id: str
     user_request: str
-    status: Literal["pending_review", "completed"]
+    status: Literal["running", "pending_review", "completed", "failed"]
     pending_review_id: str | None = None
+    error: str | None = None
+    plan: dict[str, Any] | None = None
+    completed_subtasks: dict[str, Any] = Field(default_factory=dict)
+    review_results: dict[str, Any] = Field(default_factory=dict)
     final_output: str | None = None
     execution_trace: list[dict[str, Any]] = Field(default_factory=list)
 
@@ -84,22 +90,141 @@ def create_review_router(
         user_id: str,
         user_request: str,
         result: dict[str, Any],
+        forced_status: Literal["running", "pending_review", "completed", "failed"] | None = None,
+        error: str | None = None,
     ) -> TaskStatusResponse:
         is_paused = "__interrupt__" in result
         pending = queue.list_items(status="pending", user_id=user_id)
         pending_for_task = [p for p in pending if p.task_id == task_id]
+
+        plan_obj = result.get("plan")
+        plan_dict = plan_obj.model_dump() if hasattr(plan_obj, "model_dump") else plan_obj
+        completed_dict = {
+            k: (v.model_dump() if hasattr(v, "model_dump") else v)
+            for k, v in (result.get("completed_subtasks") or {}).items()
+        }
+        reviews_dict = {
+            k: (v.model_dump() if hasattr(v, "model_dump") else v)
+            for k, v in (result.get("review_results") or {}).items()
+        }
+
+        computed_status: Literal["running", "pending_review", "completed", "failed"] = (
+            forced_status or ("pending_review" if is_paused else "completed")
+        )
         resp = TaskStatusResponse(
             task_id=task_id,
             thread_id=thread_id,
             user_id=user_id,
             user_request=user_request,
-            status="pending_review" if is_paused else "completed",
-            pending_review_id=pending_for_task[0].review_id if (is_paused and pending_for_task) else None,
+            status=computed_status,
+            pending_review_id=(
+                pending_for_task[0].review_id
+                if (computed_status == "pending_review" and pending_for_task)
+                else None
+            ),
+            error=error,
+            plan=plan_dict,
+            completed_subtasks=completed_dict,
+            review_results=reviews_dict,
             final_output=result.get("final_output"),
             execution_trace=list(result.get("execution_trace", [])),
         )
         tasks_by_id[task_id] = resp
         return resp
+
+    def _build_run_config(thread_id: str, task_id: str, user_id: str) -> tuple[dict[str, Any], bool]:
+        config: dict[str, Any] = {
+            "configurable": {"thread_id": thread_id},
+            "metadata": {"task_id": task_id, "user_id": user_id},
+        }
+        handler = get_langfuse_callback()
+        if handler is not None:
+            config["callbacks"] = [handler]
+            return config, True
+        return config, False
+
+    def _run_stream_in_background(
+        task_id: str,
+        thread_id: str,
+        user_id: str,
+        user_request: str,
+        graph_input: Any,
+    ) -> None:
+        latest_state: dict[str, Any] = {}
+        config, traced = _build_run_config(thread_id, task_id, user_id)
+        try:
+            graph = _get_graph()
+            for chunk in graph.stream(
+                graph_input,
+                config=config,
+                stream_mode="values",
+            ):
+                if isinstance(chunk, dict):
+                    latest_state = chunk
+                    is_interrupt = "__interrupt__" in chunk
+                    _to_task_response(
+                        task_id,
+                        thread_id,
+                        user_id,
+                        user_request,
+                        latest_state,
+                        forced_status="pending_review" if is_interrupt else "running",
+                    )
+
+            is_paused = "__interrupt__" in latest_state
+            _to_task_response(
+                task_id,
+                thread_id,
+                user_id,
+                user_request,
+                latest_state,
+                forced_status="pending_review" if is_paused else "completed",
+            )
+        except Exception as exc:
+            _to_task_response(
+                task_id,
+                thread_id,
+                user_id,
+                user_request,
+                latest_state,
+                forced_status="failed",
+                error=str(exc),
+            )
+        finally:
+            if traced:
+                flush_langfuse()
+
+    @router.post("/tasks/start", response_model=TaskStatusResponse)
+    def start_task_async(body: RunTaskRequest) -> TaskStatusResponse:
+        """Start a task in the background so the UI can poll live step-by-step progress."""
+        task_id = uuid4().hex[:8]
+        thread_id = f"thread-{task_id}"
+        initial = _to_task_response(
+            task_id,
+            thread_id,
+            body.user_id,
+            body.user_request,
+            {},
+            forced_status="running",
+        )
+        thread = threading.Thread(
+            target=_run_stream_in_background,
+            args=(
+                task_id,
+                thread_id,
+                body.user_id,
+                body.user_request,
+                {
+                    "task_id": task_id,
+                    "user_id": body.user_id,
+                    "user_request": body.user_request,
+                    "require_human_review": body.require_human_review,
+                },
+            ),
+            daemon=True,
+        )
+        thread.start()
+        return initial
 
     @router.post("/tasks/run", response_model=TaskStatusResponse)
     def run_task(body: RunTaskRequest) -> TaskStatusResponse:
@@ -107,17 +232,22 @@ def create_review_router(
         task_id = uuid4().hex[:8]
         thread_id = f"thread-{task_id}"
         graph = _get_graph()
+        config, traced = _build_run_config(thread_id, task_id, body.user_id)
 
-        result = graph.invoke(
-            {
-                "task_id": task_id,
-                "user_id": body.user_id,
-                "user_request": body.user_request,
-                "require_human_review": body.require_human_review,
-            },
-            config={"configurable": {"thread_id": thread_id}},
-        )
-        return _to_task_response(task_id, thread_id, body.user_id, body.user_request, result)
+        try:
+            result = graph.invoke(
+                {
+                    "task_id": task_id,
+                    "user_id": body.user_id,
+                    "user_request": body.user_request,
+                    "require_human_review": body.require_human_review,
+                },
+                config=config,
+            )
+            return _to_task_response(task_id, thread_id, body.user_id, body.user_request, result)
+        finally:
+            if traced:
+                flush_langfuse()
 
     @router.get("/tasks/{task_id}")
     def get_task_status(task_id: str) -> dict[str, Any]:
@@ -165,16 +295,27 @@ def create_review_router(
             f"Prior Q&A: {json.dumps(item.chat_history, default=str)}\n\n"
             f"Human operator's question: {body.question}"
         )
-        reply = model.invoke([
-            SystemMessage(
-                content=(
-                    "You are the Supervisor Agent answering a human reviewer's clarifying question "
-                    "about a paused task. Be concise, honest about uncertainty, and grounded in the context."
-                )
-            ),
-            HumanMessage(content=context_prompt),
-        ])
-        answer_text = reply.content if isinstance(reply.content, str) else str(reply.content)
+        handler = get_langfuse_callback()
+        invoke_kwargs: dict[str, Any] = {}
+        if handler is not None and chat_llm is None and supervisor_llm is None:
+            invoke_kwargs["config"] = {"callbacks": [handler]}
+        try:
+            reply = model.invoke(
+                [
+                    SystemMessage(
+                        content=(
+                            "You are the Supervisor Agent answering a human reviewer's clarifying question "
+                            "about a paused task. Be concise, honest about uncertainty, and grounded in the context."
+                        )
+                    ),
+                    HumanMessage(content=context_prompt),
+                ],
+                **invoke_kwargs,
+            )
+        finally:
+            if handler is not None and invoke_kwargs:
+                flush_langfuse()
+        answer_text = extract_message_text(reply)
         return queue.append_chat(review_id, "agent", answer_text)
 
     @router.post("/reviews/{review_id}/decide")
@@ -192,10 +333,15 @@ def create_review_router(
         if task is None:
             raise HTTPException(status_code=404, detail="Associated task not found")
 
-        result = _get_graph().invoke(
-            Command(resume={"action": body.action.value, "note": body.note}),
-            config={"configurable": {"thread_id": task.thread_id}},
-        )
+        config, traced = _build_run_config(task.thread_id, task.task_id, task.user_id)
+        try:
+            result = _get_graph().invoke(
+                Command(resume={"action": body.action.value, "note": body.note}),
+                config=config,
+            )
+        finally:
+            if traced:
+                flush_langfuse()
 
         ltm = _get_ltm()
         if ltm is not None:
@@ -221,6 +367,54 @@ def create_review_router(
             result,
         )
         return {"review": queue.get(review_id), "task": updated_task}
+
+    @router.post("/reviews/{review_id}/decide_start", response_model=TaskStatusResponse)
+    def decide_review_async(review_id: str, body: DecideReviewRequest) -> TaskStatusResponse:
+        """Submit human decision and resume execution in the background for live polling."""
+        item = queue.get(review_id)
+        if item is None:
+            raise HTTPException(status_code=404, detail="Review item not found")
+        if item.status == "resolved":
+            raise HTTPException(status_code=400, detail="Review item is already resolved")
+        if item.status == "notified":
+            raise HTTPException(status_code=400, detail="Non-blocking notifications do not require a decision")
+
+        task = tasks_by_id.get(item.task_id)
+        if task is None:
+            raise HTTPException(status_code=404, detail="Associated task not found")
+
+        ltm = _get_ltm()
+        if ltm is not None:
+            ltm.add_memories([
+                MemoryRecord(
+                    user_id=item.user_id,
+                    task_id=item.task_id,
+                    category=MemoryCategory.TASK_OUTCOME,
+                    content=(
+                        f"Human decision ({body.action.value}) on '{item.user_request}': "
+                        f"{body.note or 'No additional note.'}"
+                    ),
+                    plan_summary=item.proposed_action,
+                    worked=body.action != HumanAction.REJECT,
+                )
+            ])
+
+        running_task = task.model_copy(update={"status": "running", "pending_review_id": None, "error": None})
+        tasks_by_id[task.task_id] = running_task
+
+        thread = threading.Thread(
+            target=_run_stream_in_background,
+            args=(
+                task.task_id,
+                task.thread_id,
+                task.user_id,
+                task.user_request,
+                Command(resume={"action": body.action.value, "note": body.note}),
+            ),
+            daemon=True,
+        )
+        thread.start()
+        return running_task
 
     return router
 
@@ -271,16 +465,27 @@ def create_review_router(
             f"Prior Q&A: {json.dumps(item.chat_history, default=str)}\n\n"
             f"Human operator's question: {body.question}"
         )
-        reply = model.invoke([
-            SystemMessage(
-                content=(
-                    "You are the Supervisor Agent answering a human reviewer's clarifying question "
-                    "about a paused task. Be concise, honest about uncertainty, and grounded in the context."
-                )
-            ),
-            HumanMessage(content=context_prompt),
-        ])
-        answer_text = reply.content if isinstance(reply.content, str) else str(reply.content)
+        handler = get_langfuse_callback()
+        invoke_kwargs: dict[str, Any] = {}
+        if handler is not None and chat_llm is None and supervisor_llm is None:
+            invoke_kwargs["config"] = {"callbacks": [handler]}
+        try:
+            reply = model.invoke(
+                [
+                    SystemMessage(
+                        content=(
+                            "You are the Supervisor Agent answering a human reviewer's clarifying question "
+                            "about a paused task. Be concise, honest about uncertainty, and grounded in the context."
+                        )
+                    ),
+                    HumanMessage(content=context_prompt),
+                ],
+                **invoke_kwargs,
+            )
+        finally:
+            if handler is not None and invoke_kwargs:
+                flush_langfuse()
+        answer_text = extract_message_text(reply)
         return queue.append_chat(review_id, "agent", answer_text)
 
     @router.post("/reviews/{review_id}/decide")
@@ -298,10 +503,15 @@ def create_review_router(
         if task is None:
             raise HTTPException(status_code=404, detail="Associated task not found")
 
-        result = _get_graph().invoke(
-            Command(resume={"action": body.action.value, "note": body.note}),
-            config={"configurable": {"thread_id": task.thread_id}},
-        )
+        config, traced = _build_run_config(task.thread_id, task.task_id, task.user_id)
+        try:
+            result = _get_graph().invoke(
+                Command(resume={"action": body.action.value, "note": body.note}),
+                config=config,
+            )
+        finally:
+            if traced:
+                flush_langfuse()
 
         ltm = _get_ltm()
         if ltm is not None:
@@ -327,5 +537,53 @@ def create_review_router(
             result,
         )
         return {"review": queue.get(review_id), "task": updated_task}
+
+    @router.post("/reviews/{review_id}/decide_start", response_model=TaskStatusResponse)
+    def decide_review_async(review_id: str, body: DecideReviewRequest) -> TaskStatusResponse:
+        """Submit human decision and resume execution in the background for live polling."""
+        item = queue.get(review_id)
+        if item is None:
+            raise HTTPException(status_code=404, detail="Review item not found")
+        if item.status == "resolved":
+            raise HTTPException(status_code=400, detail="Review item is already resolved")
+        if item.status == "notified":
+            raise HTTPException(status_code=400, detail="Non-blocking notifications do not require a decision")
+
+        task = tasks_by_id.get(item.task_id)
+        if task is None:
+            raise HTTPException(status_code=404, detail="Associated task not found")
+
+        ltm = _get_ltm()
+        if ltm is not None:
+            ltm.add_memories([
+                MemoryRecord(
+                    user_id=item.user_id,
+                    task_id=item.task_id,
+                    category=MemoryCategory.TASK_OUTCOME,
+                    content=(
+                        f"Human decision ({body.action.value}) on '{item.user_request}': "
+                        f"{body.note or 'No additional note.'}"
+                    ),
+                    plan_summary=item.proposed_action,
+                    worked=body.action != HumanAction.REJECT,
+                )
+            ])
+
+        running_task = task.model_copy(update={"status": "running", "pending_review_id": None, "error": None})
+        tasks_by_id[task.task_id] = running_task
+
+        thread = threading.Thread(
+            target=_run_stream_in_background,
+            args=(
+                task.task_id,
+                task.thread_id,
+                task.user_id,
+                task.user_request,
+                Command(resume={"action": body.action.value, "note": body.note}),
+            ),
+            daemon=True,
+        )
+        thread.start()
+        return running_task
 
     return router

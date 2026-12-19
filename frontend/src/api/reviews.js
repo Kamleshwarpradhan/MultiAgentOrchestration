@@ -23,6 +23,13 @@ export function runTask({ user_request, user_id, require_human_review = false })
   });
 }
 
+export function startTask({ user_request, user_id, require_human_review = false }) {
+  return request("/tasks/start", {
+    method: "POST",
+    body: JSON.stringify({ user_request, user_id, require_human_review }),
+  });
+}
+
 export function getTaskStatus(taskId) {
   return request(`/tasks/${encodeURIComponent(taskId)}`);
 }
@@ -48,6 +55,13 @@ export function askClarifyingQuestion(reviewId, question) {
 
 export function decideReview(reviewId, { action, note = "" }) {
   return request(`/reviews/${encodeURIComponent(reviewId)}/decide`, {
+    method: "POST",
+    body: JSON.stringify({ action, note }),
+  });
+}
+
+export function startDecideReview(reviewId, { action, note = "" }) {
+  return request(`/reviews/${encodeURIComponent(reviewId)}/decide_start`, {
     method: "POST",
     body: JSON.stringify({ action, note }),
   });

@@ -31,10 +31,14 @@ def get_langfuse_callback() -> "CallbackHandler | None":
 
 
 def flush_langfuse() -> None:
-    """Flush buffered Langfuse spans before a short-lived CLI script exits."""
+    """Flush buffered Langfuse spans safely before a short-lived script or background run ends."""
     if not is_langfuse_enabled():
         return
 
     from langfuse import get_client
 
-    get_client(public_key=settings.langfuse_public_key).flush()
+    try:
+        get_client(public_key=settings.langfuse_public_key).flush()
+    except Exception:
+        # Observability should never crash or fail a completed task run.
+        pass

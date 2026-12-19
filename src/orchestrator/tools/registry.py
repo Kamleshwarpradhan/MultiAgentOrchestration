@@ -6,7 +6,7 @@ from collections import defaultdict, deque
 from datetime import datetime, timezone
 from typing import Any, Callable
 
-from langchain_core.tools import StructuredTool
+from langchain_core.tools import StructuredTool, ToolException
 from pydantic import BaseModel, ConfigDict, Field
 
 from orchestrator.state import SpecialistType
@@ -156,7 +156,12 @@ class ToolRegistry:
         lc_tools: list[StructuredTool] = []
         for tool in self.get_tools_for_specialist(specialist):
             def _runner(_tool_name: str = tool.name, **kwargs: Any) -> dict[str, Any]:
-                return self.invoke(_tool_name, specialist, kwargs)
+                try:
+                    return self.invoke(_tool_name, specialist, kwargs)
+                except Exception as exc:
+                    # Convert into ToolException so StructuredTool(handle_tool_error=...)
+                    # returns the error message to the LLM instead of crashing the loop.
+                    raise ToolException(str(exc)) from exc
 
             lc_tools.append(
                 StructuredTool.from_function(

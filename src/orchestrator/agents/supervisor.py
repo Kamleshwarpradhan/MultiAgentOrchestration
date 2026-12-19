@@ -7,7 +7,7 @@ from uuid import uuid4
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import HumanMessage, SystemMessage
 
-from orchestrator.llm import get_llm
+from orchestrator.llm import extract_message_text, get_llm
 from orchestrator.state import ExecutionPlan, OrchestratorState, SpecialistType
 
 PLANNING_SYSTEM_PROMPT = f"""You are the Supervisor Agent of a multi-agent orchestration system.
@@ -178,7 +178,7 @@ def run_synthesis(
         ),
     ])
 
-    final_text = ai_message.content if isinstance(ai_message.content, str) else str(ai_message.content)
+    final_text = extract_message_text(ai_message)
     return {
         "final_output": final_text,
         "execution_trace": [

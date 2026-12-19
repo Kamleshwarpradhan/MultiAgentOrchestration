@@ -1,10 +1,13 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   askClarifyingQuestion,
-  decideReview,
   getReviewItem,
-  runTask,
+  getTaskStatus,
+  startDecideReview,
+  startTask,
 } from "../api/reviews";
+import AgentChatWidget from "./AgentChatWidget.jsx";
+import TaskGraphView from "./TaskGraphView.jsx";
 
 const LEVEL_META = {
   notify: { label: "Notify", className: "level-notify" },
@@ -29,17 +32,46 @@ export default function ReviewWorkspace({
   const [taskInput, setTaskInput] = useState("");
   const [requireReview, setRequireReview] = useState(false);
   const [runningTask, setRunningTask] = useState(false);
-  const [latestTask, setLatestTask] = useState(null);
+  const [activeTask, setActiveTask] = useState(null);
 
   const [queueFilter, setQueueFilter] = useState("pending");
-  const [selectedId, setSelectedId] = useState(null);
   const [selectedItem, setSelectedItem] = useState(null);
 
-  const [questionText, setQuestionText] = useState("");
   const [asking, setAsking] = useState(false);
-
   const [decisionNote, setDecisionNote] = useState("");
   const [deciding, setDeciding] = useState(false);
+  const pollTimerRef = useRef(null);
+
+  useEffect(() => {
+    return () => {
+      if (pollTimerRef.current) clearInterval(pollTimerRef.current);
+    };
+  }, []);
+
+  function startPollingTask(taskId, onComplete) {
+    if (pollTimerRef.current) clearInterval(pollTimerRef.current);
+    pollTimerRef.current = setInterval(async () => {
+      try {
+        const res = await getTaskStatus(taskId);
+        const task = res?.task;
+        if (!task) return;
+        setActiveTask(task);
+
+        if (task.status !== "running") {
+          clearInterval(pollTimerRef.current);
+          pollTimerRef.current = null;
+          await onQueueRefresh();
+          await onComplete(task);
+        }
+      } catch (err) {
+        clearInterval(pollTimerRef.current);
+        pollTimerRef.current = null;
+        setRunningTask(false);
+        setDeciding(false);
+        onErrorChange(err.message || "Lost connection while polling task status.");
+      }
+    }, 700);
+  }
 
   const filteredQueue = queueItems.filter((item) => {
     if (!queueFilter) return true;
@@ -52,10 +84,15 @@ export default function ReviewWorkspace({
       : filteredQueue[0] || queueItems[0] || null;
 
   async function handleSelectReview(reviewId) {
-    setSelectedId(reviewId);
     try {
       const fresh = await getReviewItem(reviewId);
       setSelectedItem(fresh);
+      if (fresh.task_id) {
+        const taskRes = await getTaskStatus(fresh.task_id).catch(() => null);
+        if (taskRes?.task) {
+          setActiveTask(taskRes.task);
+        }
+      }
     } catch (err) {
       onErrorChange(err.message || "Failed to load review details.");
     }
@@ -68,43 +105,43 @@ export default function ReviewWorkspace({
 
     setRunningTask(true);
     onErrorChange("");
-    onStatusChange("");
+    onStatusChange("Starting task...");
     try {
-      const res = await runTask({
+      const started = await startTask({
         user_request: prompt,
         user_id: activeUserId,
         require_human_review: requireReview,
       });
-      setLatestTask(res);
+      setActiveTask(started);
       setTaskInput("");
-      await onQueueRefresh();
 
-      if (res.status === "pending_review" && res.pending_review_id) {
-        setQueueFilter("pending");
-        await handleSelectReview(res.pending_review_id);
-        onStatusChange(`Task ${res.task_id} paused for human review.`);
-      } else {
-        onStatusChange(`Task ${res.task_id} completed automatically.`);
-      }
+      startPollingTask(started.task_id, async (task) => {
+        setRunningTask(false);
+        if (task.status === "failed") {
+          onErrorChange(task.error || "Task execution failed.");
+          return;
+        }
+        if (task.status === "pending_review" && task.pending_review_id) {
+          setQueueFilter("pending");
+          const fresh = await getReviewItem(task.pending_review_id);
+          setSelectedItem(fresh);
+          onStatusChange(`Task ${task.task_id} paused at "${fresh.stage}" for human review.`);
+        } else {
+          onStatusChange(`Task ${task.task_id} completed.`);
+        }
+      });
     } catch (err) {
-      onErrorChange(err.message || "Failed to execute task.");
-    } finally {
       setRunningTask(false);
+      onErrorChange(err.message || "Failed to start task.");
     }
   }
 
-  async function handleAskQuestion(e) {
-    e.preventDefault();
-    if (!activeReview) return;
-    const q = questionText.trim();
-    if (!q) return;
-
+  async function handleAskQuestion(reviewId, question) {
     setAsking(true);
     onErrorChange("");
     try {
-      const updated = await askClarifyingQuestion(activeReview.review_id, q);
+      const updated = await askClarifyingQuestion(reviewId, question);
       setSelectedItem(updated);
-      setQuestionText("");
       await onQueueRefresh();
     } catch (err) {
       onErrorChange(err.message || "Failed to ask clarifying question.");
@@ -116,33 +153,43 @@ export default function ReviewWorkspace({
   async function handleDecision(action) {
     if (!activeReview) return;
     if (action === "take_over" && !decisionNote.trim()) {
-      onErrorChange("Please enter your direct output or instructions in the note box for Take Over.");
+      onErrorChange("Please enter your direct output in the note box before clicking Take Over.");
       return;
     }
 
     setDeciding(true);
     onErrorChange("");
-    onStatusChange("");
+    onStatusChange(`Applying "${action}"...`);
     try {
-      const res = await decideReview(activeReview.review_id, {
+      const running = await startDecideReview(activeReview.review_id, {
         action,
         note: decisionNote.trim(),
       });
-      setSelectedItem(res.review);
-      setLatestTask(res.task);
+      setActiveTask(running);
       setDecisionNote("");
-      await onQueueRefresh();
 
-      if (res.task.status === "pending_review" && res.task.pending_review_id) {
-        await handleSelectReview(res.task.pending_review_id);
-        onStatusChange(`Decision "${action}" applied — task paused at next review gate.`);
-      } else {
-        onStatusChange(`Decision "${action}" applied — task ${res.task.task_id} completed.`);
-      }
+      startPollingTask(running.task_id, async (task) => {
+        setDeciding(false);
+        if (task.status === "failed") {
+          onErrorChange(task.error || "Task failed after decision.");
+          return;
+        }
+        if (task.status === "pending_review" && task.pending_review_id) {
+          setQueueFilter("pending");
+          const nextReview = await getReviewItem(task.pending_review_id);
+          setSelectedItem(nextReview);
+          onStatusChange(
+            `Applied "${action}" — paused at next gate (${nextReview.stage}: ${LEVEL_META[nextReview.level]?.label || nextReview.level}).`,
+          );
+        } else {
+          const updatedReview = await getReviewItem(activeReview.review_id).catch(() => null);
+          if (updatedReview) setSelectedItem(updatedReview);
+          onStatusChange(`Applied "${action}" — task ${task.task_id} finished.`);
+        }
+      });
     } catch (err) {
-      onErrorChange(err.message || "Failed to submit decision.");
-    } finally {
       setDeciding(false);
+      onErrorChange(err.message || "Failed to submit decision.");
     }
   }
 
@@ -150,18 +197,10 @@ export default function ReviewWorkspace({
     ? LEVEL_META[activeReview.level] || { label: activeReview.level, className: "level-action" }
     : null;
 
-  const planSubtasks = activeReview?.plan?.subtasks || [];
-  const completedMap = activeReview?.completed_subtasks || {};
-
   return (
     <div className="review-workspace">
-      {/* Task Runner */}
+      {/* Compact Task Launcher Bar */}
       <article className="card task-runner-card">
-        <div className="card-header">
-          <h2>Run Task with Human-in-the-Loop Policy</h2>
-          <span className="muted">Triggers pre-plan or post-review approvals automatically</span>
-        </div>
-
         <form className="task-runner-form" onSubmit={handleRunTask}>
           <div className="field task-input-grow">
             <label htmlFor="task-prompt-input" className="visually-hidden">
@@ -173,7 +212,7 @@ export default function ReviewWorkspace({
               type="text"
               value={taskInput}
               onChange={(e) => setTaskInput(e.target.value)}
-              placeholder="e.g. Query metrics table, or 'Delete stale rows from metrics' to trigger approval..."
+              placeholder="Enter a task (e.g. 'Query metrics table' or 'Delete stale rows from metrics')..."
               required
             />
           </div>
@@ -193,227 +232,106 @@ export default function ReviewWorkspace({
             {runningTask ? "Running..." : "Run Task"}
           </button>
         </form>
-
-        {latestTask && (
-          <div className="latest-task-box">
-            <div className="latest-task-meta">
-              <span>
-                Task <strong>{latestTask.task_id}</strong>
-              </span>
-              <span className={`badge ${latestTask.status === "completed" ? "badge-worked" : "badge-sim"}`}>
-                {latestTask.status === "completed" ? "COMPLETED" : "PENDING REVIEW"}
-              </span>
-            </div>
-            {latestTask.final_output && (
-              <p className="latest-task-output">{latestTask.final_output}</p>
-            )}
-          </div>
-        )}
       </article>
 
-      {/* Split Queue + Inspector */}
-      <div className="review-split-grid">
-        <aside className="card queue-column" aria-label="Approval Queue">
-          <div className="card-header">
-            <h2>Approval Queue</h2>
-            <span className="muted">{filteredQueue.length} item(s)</span>
-          </div>
+      {/* Side-by-Side Workbench: Left = Planning/Queue/Decisions | Right = Visual Graph & Output */}
+      <div className="workbench-grid">
+        {/* LEFT COLUMN */}
+        <section className="workbench-left" aria-label="Planning and Decision Controls">
+          {/* Compact Queue Switcher */}
+          <article className="card queue-strip-card">
+            <div className="card-header">
+              <h2>Review Queue</h2>
+              <div className="pill-group" role="group" aria-label="Queue status filter">
+                {[
+                  { id: "pending", label: "Pending" },
+                  { id: "notified", label: "Notify" },
+                  { id: "resolved", label: "Resolved" },
+                  { id: "", label: "All" },
+                ].map((f) => (
+                  <button
+                    key={f.id || "all"}
+                    type="button"
+                    className={`pill pill-sm ${queueFilter === f.id ? "pill-active" : ""}`}
+                    onClick={() => setQueueFilter(f.id)}
+                  >
+                    {f.label}
+                  </button>
+                ))}
+              </div>
+            </div>
 
-          <div className="pill-group queue-pills" role="group" aria-label="Queue status filter">
-            {[
-              { id: "pending", label: "Pending" },
-              { id: "notified", label: "Notifications" },
-              { id: "resolved", label: "Resolved" },
-              { id: "", label: "All" },
-            ].map((f) => (
-              <button
-                key={f.id || "all"}
-                type="button"
-                className={`pill ${queueFilter === f.id ? "pill-active" : ""}`}
-                onClick={() => setQueueFilter(f.id)}
-              >
-                {f.label}
-              </button>
-            ))}
-          </div>
+            {filteredQueue.length === 0 ? (
+              <p className="empty-inline">No {queueFilter || ""} review items.</p>
+            ) : (
+              <ul className="queue-list-compact">
+                {filteredQueue.map((item) => {
+                  const lvl = LEVEL_META[item.level] || { label: item.level, className: "level-action" };
+                  const isActive = activeReview?.review_id === item.review_id;
+                  return (
+                    <li key={item.review_id}>
+                      <button
+                        type="button"
+                        className={`queue-item-btn ${isActive ? "queue-item-active" : ""}`}
+                        onClick={() => handleSelectReview(item.review_id)}
+                      >
+                        <div className="queue-item-top">
+                          <span className={`level-badge ${lvl.className}`}>{lvl.label}</span>
+                          <span className="muted">
+                            {item.stage} · {formatTime(item.created_at)}
+                          </span>
+                        </div>
+                        <div className="queue-item-title">{item.user_request}</div>
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </article>
 
-          {filteredQueue.length === 0 ? (
-            <p className="empty-inline">No items in this queue view.</p>
-          ) : (
-            <ul className="queue-list">
-              {filteredQueue.map((item) => {
-                const lvl = LEVEL_META[item.level] || { label: item.level, className: "level-action" };
-                const isActive = activeReview?.review_id === item.review_id;
-                return (
-                  <li key={item.review_id}>
-                    <button
-                      type="button"
-                      className={`queue-item-btn ${isActive ? "queue-item-active" : ""}`}
-                      onClick={() => handleSelectReview(item.review_id)}
-                    >
-                      <div className="queue-item-top">
-                        <span className={`level-badge ${lvl.className}`}>{lvl.label}</span>
-                        <span className="muted">{formatTime(item.created_at)}</span>
-                      </div>
-                      <div className="queue-item-title">{item.user_request}</div>
-                      <div className="queue-item-sub">
-                        Stage: {item.stage} · Status: {item.status}
-                      </div>
-                    </button>
-                  </li>
-                );
-              })}
-            </ul>
-          )}
-        </aside>
-
-        <section className="review-detail-col" aria-label="Review Decision Details">
+          {/* Planning / Gate Details + Decision Controls */}
           {!activeReview ? (
             <div className="card empty-state">
-              Select a review item from the queue (or run a task above) to inspect agent context,
-              ask clarifying questions, and approve or override decisions.
+              Run a task above or select an item from the queue to review its plan and approve.
             </div>
           ) : (
-            <>
-              <article className="card">
-                <div className="memory-card-top">
-                  <div className="badges">
-                    <span className={`level-badge ${levelInfo.className}`}>{levelInfo.label}</span>
-                    <span className="badge badge-task_outcome">Stage: {activeReview.stage}</span>
-                    <span className="badge badge-sim">Task {activeReview.task_id}</span>
-                  </div>
-                  <span className="muted">Status: {activeReview.status}</span>
+            <article className="card decision-panel-card">
+              <div className="memory-card-top">
+                <div className="badges">
+                  <span className={`level-badge ${levelInfo.className}`}>{levelInfo.label}</span>
+                  <span className="badge badge-task_outcome">Gate: {activeReview.stage}</span>
+                  <span className="badge badge-sim">Task {activeReview.task_id}</span>
                 </div>
-
-                <h2>{activeReview.user_request}</h2>
-
-                <div className="proposed-box">
-                  <p className="proposed-label">Agent Proposed Action</p>
-                  <p className="proposed-text">{activeReview.proposed_action}</p>
-                  {activeReview.agent_reasoning && (
-                    <p className="muted">Reasoning: {activeReview.agent_reasoning}</p>
-                  )}
-                </div>
-
-                {activeReview.reasons?.length > 0 && (
-                  <div className="reasons-block">
-                    <h3>Escalation Triggers</h3>
-                    <ul>
-                      {activeReview.reasons.map((r, idx) => (
-                        <li key={idx}>{r}</li>
-                      ))}
-                    </ul>
-                  </div>
-                )}
-
-                {planSubtasks.length > 0 && (
-                  <div className="progress-block">
-                    <h3>Execution Progress</h3>
-                    <ul className="progress-list">
-                      {planSubtasks.map((sub) => {
-                        const done = completedMap[sub.id];
-                        return (
-                          <li key={sub.id} className="progress-item">
-                            <span className="progress-id">{sub.id}</span>
-                            <span className="progress-desc">
-                              <strong>[{sub.assigned_specialist}]</strong> {sub.description}
-                              {done?.output?.summary ? ` — ${done.output.summary}` : ""}
-                            </span>
-                            <span className={`badge ${done ? (done.status === "Success" ? "badge-worked" : "badge-failed") : "badge-user_preference"}`}>
-                              {done ? `${done.status} (${Number(done.confidence).toFixed(2)})` : "Pending"}
-                            </span>
-                          </li>
-                        );
-                      })}
-                    </ul>
-                  </div>
-                )}
-              </article>
-
-              {/* Relevant Memories + Past Similar Decisions */}
-              <div className="context-pair-grid">
-                <article className="card">
-                  <h3>Relevant Memories</h3>
-                  {activeReview.relevant_memories?.length ? (
-                    <ul className="mini-list">
-                      {activeReview.relevant_memories.map((mem, idx) => (
-                        <li key={mem.id || idx}>
-                          <span className="badge badge-domain_fact">{mem.category}</span>{" "}
-                          {mem.content}
-                        </li>
-                      ))}
-                    </ul>
-                  ) : (
-                    <p className="empty-inline">No long-term memories attached to this task.</p>
-                  )}
-                </article>
-
-                <article className="card">
-                  <h3>Past Similar Decisions</h3>
-                  {activeReview.past_decisions?.length ? (
-                    <ul className="mini-list">
-                      {activeReview.past_decisions.map((dec, idx) => (
-                        <li key={idx}>
-                          <span className={`badge ${dec.worked ? "badge-worked" : "badge-failed"}`}>
-                            sim {Number(dec.similarity || 0).toFixed(2)}
-                          </span>{" "}
-                          {dec.content}
-                        </li>
-                      ))}
-                    </ul>
-                  ) : (
-                    <p className="empty-inline">No prior human decisions found for similar tasks.</p>
-                  )}
-                </article>
+                <span className="muted">{activeReview.status}</span>
               </div>
 
-              {/* Clarifying Chat Panel */}
-              <article className="card">
-                <h3>Ask the Agent Before Deciding</h3>
-                <div className="chat-thread">
-                  {activeReview.chat_history?.length ? (
-                    activeReview.chat_history.map((msg, idx) => (
-                      <div
-                        key={idx}
-                        className={`chat-bubble ${msg.role === "human" ? "chat-human" : "chat-agent"}`}
-                      >
-                        <span className="chat-role">{msg.role === "human" ? "You" : "Agent"}</span>
-                        <p>{msg.message}</p>
-                      </div>
-                    ))
-                  ) : (
-                    <p className="empty-inline">
-                      Ask a clarifying question (e.g., “Why was confidence low?” or “Which rows are affected?”).
-                    </p>
-                  )}
+              <h2>{activeReview.user_request}</h2>
+
+              <div className="proposed-box">
+                <p className="proposed-label">Proposed Action &amp; Plan Reasoning</p>
+                <p className="proposed-text">{activeReview.proposed_action}</p>
+                {activeReview.agent_reasoning && (
+                  <p className="muted">{activeReview.agent_reasoning}</p>
+                )}
+              </div>
+
+              {activeReview.reasons?.length > 0 && (
+                <div className="reasons-block">
+                  <h3>Escalation Triggers</h3>
+                  <ul>
+                    {activeReview.reasons.map((r, idx) => (
+                      <li key={idx}>{r}</li>
+                    ))}
+                  </ul>
                 </div>
+              )}
 
-                <form className="chat-form" onSubmit={handleAskQuestion}>
-                  <label htmlFor="clarify-question-input" className="visually-hidden">
-                    Clarifying question
-                  </label>
-                  <input
-                    id="clarify-question-input"
-                    name="question"
-                    type="text"
-                    value={questionText}
-                    onChange={(e) => setQuestionText(e.target.value)}
-                    placeholder="Ask the agent a clarifying question..."
-                    disabled={asking}
-                  />
-                  <button type="submit" className="btn btn-soft" disabled={asking}>
-                    {asking ? "Asking..." : "Ask"}
-                  </button>
-                </form>
-              </article>
-
-              {/* Action Controls */}
               {activeReview.status === "pending" ? (
-                <article className="card">
-                  <h3>Your Decision</h3>
+                <div className="decision-controls-section">
                   <div className="field">
                     <label htmlFor="decision-note-input">
-                      Feedback / Modification Instructions / Take-Over Output
+                      Decision Note / Modification / Take-Over Output
                     </label>
                     <textarea
                       id="decision-note-input"
@@ -421,7 +339,7 @@ export default function ReviewWorkspace({
                       rows={3}
                       value={decisionNote}
                       onChange={(e) => setDecisionNote(e.target.value)}
-                      placeholder="Optional for Approve/Reject; recommended for Modify; required for Take Over..."
+                      placeholder="Optional for Approve/Reject; instructions for Modify; final answer for Take Over..."
                     />
                   </div>
 
@@ -432,7 +350,7 @@ export default function ReviewWorkspace({
                       disabled={deciding}
                       onClick={() => handleDecision("approve")}
                     >
-                      Approve
+                      {deciding ? "Applying..." : "Approve"}
                     </button>
                     <button
                       type="button"
@@ -459,21 +377,74 @@ export default function ReviewWorkspace({
                       Reject
                     </button>
                   </div>
-                </article>
+                </div>
               ) : (
-                <article className="card">
-                  <h3>Resolution</h3>
-                  <p className="empty-inline">
-                    Status: <strong>{activeReview.status}</strong>
-                    {activeReview.human_action ? ` · Action: ${activeReview.human_action}` : ""}
-                    {activeReview.human_note ? ` · Note: "${activeReview.human_note}"` : ""}
-                  </p>
-                </article>
+                <div className="resolution-banner">
+                  Resolved: <strong>{activeReview.human_action || activeReview.status}</strong>
+                  {activeReview.human_note ? ` — "${activeReview.human_note}"` : ""}
+                </div>
               )}
-            </>
+
+              {/* Attached Memories & Past Decisions */}
+              {(activeReview.relevant_memories?.length > 0 ||
+                activeReview.past_decisions?.length > 0) && (
+                <div className="attached-context">
+                  {activeReview.relevant_memories?.length > 0 && (
+                    <div>
+                      <h3>Relevant Memories</h3>
+                      <ul className="mini-list">
+                        {activeReview.relevant_memories.map((mem, idx) => (
+                          <li key={mem.id || idx}>
+                            <span className="badge badge-domain_fact">{mem.category}</span>{" "}
+                            {mem.content}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                  {activeReview.past_decisions?.length > 0 && (
+                    <div>
+                      <h3>Past Similar Decisions</h3>
+                      <ul className="mini-list">
+                        {activeReview.past_decisions.map((dec, idx) => (
+                          <li key={idx}>
+                            <span className={`badge ${dec.worked ? "badge-worked" : "badge-failed"}`}>
+                              sim {Number(dec.similarity || 0).toFixed(2)}
+                            </span>{" "}
+                            {dec.content}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                </div>
+              )}
+            </article>
+          )}
+        </section>
+
+        {/* RIGHT COLUMN: Live Visual DAG Graph + Final Output */}
+        <section className="workbench-right" aria-label="Execution Graph and Output">
+          <TaskGraphView task={activeTask} activeReview={activeReview} />
+
+          {activeTask?.status === "completed" && activeTask.final_output && (
+            <article className="card final-output-card">
+              <div className="card-header">
+                <h2>Final Output · Task {activeTask.task_id}</h2>
+                <span className="badge badge-worked">COMPLETED</span>
+              </div>
+              <p className="latest-task-output">{activeTask.final_output}</p>
+            </article>
           )}
         </section>
       </div>
+
+      {/* Floating bottom-right Ask Agent chatbot */}
+      <AgentChatWidget
+        activeReview={activeReview}
+        onAskQuestion={handleAskQuestion}
+        asking={asking}
+      />
     </div>
   );
 }

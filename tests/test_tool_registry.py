@@ -188,3 +188,25 @@ def test_to_langchain_tools_bridges_and_logs(tmp_path: Path) -> None:
     assert len(logs) == 1
     assert logs[0].success is True
     assert logs[0].latency_ms >= 0
+
+
+def test_database_pragma_and_langchain_tool_error_recovery(tmp_path: Path) -> None:
+    registry = build_default_registry(sandbox_dir=tmp_path)
+
+    # Read-only schema inspection works cleanly
+    pragma_res = registry.invoke(
+        "database_query",
+        SpecialistType.DATA_ANALYSIS,
+        {"query": "PRAGMA table_info(metrics)"},
+    )
+    assert pragma_res["row_count"] >= 4
+    assert any(row["name"] == "category" for row in pragma_res["rows"])
+
+    # LangChain StructuredTool wrapper catches errors into a string instead of crashing
+    db_tool = next(
+        t for t in registry.to_langchain_tools(SpecialistType.DATA_ANALYSIS) if t.name == "database_query"
+    )
+    err_msg = db_tool.invoke({"query": "DELETE FROM metrics"})
+    assert isinstance(err_msg, str)
+    assert "Tool error:" in err_msg
+    assert registry.get_logs(tool_name="database_query")[-1].success is False
